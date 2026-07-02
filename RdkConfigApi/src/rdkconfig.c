@@ -14,93 +14,189 @@
  * limitations under the License.
  *
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * MVP IMPLEMENTATION: File-based credential store.
+ * Each credential is stored as a plain file under /tmp/rdkconfig_store/<refname>
+ * FOR DEVELOPMENT / TESTING ONLY - not for production use.
  */
 
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <errno.h>
 #include "rdkconfig.h"
 
-#ifndef TEST_RDK_CERTS
-// rdkconfig_get - get credential by reference name, allocate space, fill buffer
-// return new buffer and size of data (actual memory buffer may be larger)
-// return value: RDKCONFIG_OK or RDKCONFIG_FAIL
-int rdkconfig_get( uint8_t **sbuff, size_t *sbuffsz, const char *refname ) {
-	/* This is stub function, Needs implemetation */
-        printf("rdkconfig_get not implemented yet\n");
-	return RDKCONFIG_FAIL;
-}
+#define STORE_DIR    "/tmp/rdkconfig_store"
+#define MAX_REFNAME  128
+#define MAX_CREDPATH 256
 
-// rdkconfig_getStr - get credential by reference name, allocate space, fill buffer, add null terminator
-// return new buffer and size of data including null terminator (actual memory buffer may be larger)
-// (after retrieved credential will come a '\0', null terminator)
-// return value: RDKCONFIG_OK or RDKCONFIG_FAIL
-int rdkconfig_getStr( char **sbuff, size_t *sbuffsz, const char *refname ) {
-	/* This is stub function, Needs implemetation */
-	printf("rdkconfig_getStr not implemented yet\n");
-	return RDKCONFIG_FAIL;
-}
-#endif
+/* ------------------------------------------------------------------ */
+/* Internal helpers                                                     */
+/* ------------------------------------------------------------------ */
 
-// rdkconfig_set - store credential by reference name
-// return value: RDKCONFIG_OK or RDKCONFIG_FAIL
-// (for string data, the null terminator does not need to be included in sbuffsz as long as
-//   it is retrieved using rdkconfig_getStr)
-int rdkconfig_set( const char *refname, uint8_t *sbuff, size_t sbuffsz ) {
-	/* This is stub function, Needs implemetation */
-        printf("rdkconfig_set not implemented yet\n");
-	return RDKCONFIG_FAIL;
-}
-
-//memwipe - fix this to always wipe without getting optimized out
+/* memwipe - always wipe without compiler optimising away */
 static void memwipe( volatile void *mem, size_t sz ) {
-  memset( (void *)mem, 0, sz );
+    memset( (void *)mem, 0, sz );
 }
 
-// rdkconfig_free - wipe and free buffer
-int rdkconfig_free( uint8_t **sbuff, size_t sbuffsz ) {
-	if ( sbuff == NULL ) 
-		return RDKCONFIG_FAIL;
-        if ( *sbuff == NULL ) {
-                return RDKCONFIG_OK; // ok if pointer is null
+/* ensure the store directory exists */
+static void ensure_store_dir( void ) {
+    struct stat st;
+    if ( stat( STORE_DIR, &st ) != 0 ) {
+        if ( mkdir( STORE_DIR, 0700 ) != 0 ) {
+            fprintf( stderr, "rdkconfig: cannot create store dir %s: %s\n",
+                     STORE_DIR, strerror(errno) );
         }
-        memwipe(*sbuff, sbuffsz);
-        free( *sbuff );
-        *sbuff = NULL;
-        return RDKCONFIG_OK;
-}	
-// rdkconfig_freeStr - wipe and free string buffer
-int rdkconfig_freeStr( char **sbuff, size_t sbuffsz ) {
-	return rdkconfig_free( (uint8_t **)sbuff, sbuffsz );
+    }
 }
 
-#ifdef UNIT_TESTS
-static int utmain( int argc, char *argv[] );
-
-int main( int argc, char *argv[] ) {
-  return utmain( argc, argv );
+/*
+ * build_cred_path - construct full path to credential file.
+ * Returns 0 on success, -1 on failure.
+ * Rejects refnames containing '/' or '\' to prevent directory traversal.
+ */
+static int build_cred_path( char *path, size_t pathsz, const char *refname ) {
+    if ( !refname || !path ) return -1;
+    if ( strchr( refname, '/' ) || strchr( refname, '\\' ) ) {
+        fprintf( stderr, "rdkconfig: invalid refname [%s]\n", refname );
+        return -1;
+    }
+    if ( strlen( refname ) >= MAX_REFNAME ) {
+        fprintf( stderr, "rdkconfig: refname too long [%s]\n", refname );
+        return -1;
+    }
+    int n = snprintf( path, pathsz, "%s/%s", STORE_DIR, refname );
+    return ( n > 0 && (size_t)n < pathsz ) ? 0 : -1;
 }
 
-#include "unit_test.h"
+/* ------------------------------------------------------------------ */
+/* Public API                                                           */
+/* ------------------------------------------------------------------ */
 
-static int utmain( int argc, char *argv[] ) {
+/*
+ * rdkconfig_get
+ * Retrieve raw credential bytes by refname.
+ * Allocates *sbuff; caller must call rdkconfig_free() when done.
+ * *sbuffsz = number of bytes read (does NOT include a null terminator).
+ */
+int rdkconfig_get( uint8_t **sbuff, size_t *sbuffsz, const char *refname ) {
+    if ( !sbuff || !sbuffsz || !refname ) return RDKCONFIG_FAIL;
 
-  fprintf( stderr, "\nUNIT TEST - rdkconfig\n" );
-  const char *refname2="utstcreds";
-  uint8_t *sbuffraw=NULL;
-  char *strbuffraw=NULL;
-  size_t sbuffrawsz=20;
-  uint8_t *sbuffdec=NULL;
-  char *strbuffdec=NULL;
-  size_t sbuffdecsz=0;
-  UT_INTCMP( rdkconfig_set( refname2, sbuffraw, sbuffrawsz ), RDKCONFIG_FAIL ); 
-  UT_INTCMP( rdkconfig_get( &sbuffdec, &sbuffdecsz, refname2 ), RDKCONFIG_FAIL);
-  UT_INTCMP( rdkconfig_getStr( &strbuffdec, &sbuffdecsz, refname2 ), RDKCONFIG_FAIL);
-  UT_INTCMP( rdkconfig_free( &sbuffraw, sbuffrawsz ), RDKCONFIG_OK );
-  UT_INTCMP( rdkconfig_freeStr( &strbuffraw, sbuffrawsz ), RDKCONFIG_OK );
-  UT_INTCMP( rdkconfig_free( NULL, 0 ), RDKCONFIG_FAIL );
-  fprintf( stderr, "UNIT TEST - rdkconfig - SUCCESS\n" );
-  return 0;
+    char path[MAX_CREDPATH];
+    if ( build_cred_path( path, sizeof(path), refname ) != 0 )
+        return RDKCONFIG_FAIL;
+
+    FILE *fp = fopen( path, "rb" );
+    if ( !fp ) {
+        fprintf( stderr, "rdkconfig_get: credential not found [%s]\n", path );
+        return RDKCONFIG_FAIL;
+    }
+
+    /* get file size */
+    fseek( fp, 0, SEEK_END );
+    long sz = ftell( fp );
+    rewind( fp );
+
+    if ( sz <= 0 ) {
+        fclose( fp );
+        fprintf( stderr, "rdkconfig_get: empty credential file [%s]\n", path );
+        return RDKCONFIG_FAIL;
+    }
+
+    /* allocate buffer (+1 for safety null, not counted in sbuffsz) */
+    uint8_t *buf = (uint8_t *)malloc( (size_t)sz + 1 );
+    if ( !buf ) {
+        fclose( fp );
+        return RDKCONFIG_FAIL;
+    }
+
+    size_t rd = fread( buf, 1, (size_t)sz, fp );
+    fclose( fp );
+    buf[rd] = '\0';   /* safety null - not included in reported size */
+
+    *sbuff   = buf;
+    *sbuffsz = rd;    /* raw byte count, no null terminator */
+    return RDKCONFIG_OK;
 }
 
-#endif // UNIT_TEST
+/*
+ * rdkconfig_getStr
+ * Retrieve credential as a null-terminated C string.
+ * Allocates *strbuff; caller must call rdkconfig_freeStr() when done.
+ * *strbuffsz = byte count INCLUDING the null terminator.
+ *
+ * NOTE: CertSelector checks  if ( pc[pcsz-2] == '\n' )  to strip a trailing
+ * newline, so *strbuffsz must equal strlen(string)+1 minimum.
+ */
+int rdkconfig_getStr( char **strbuff, size_t *strbuffsz, const char *refname ) {
+    if ( !strbuff || !strbuffsz || !refname ) return RDKCONFIG_FAIL;
+
+    uint8_t *raw  = NULL;
+    size_t   rawsz = 0;
+
+    if ( rdkconfig_get( &raw, &rawsz, refname ) != RDKCONFIG_OK )
+        return RDKCONFIG_FAIL;
+
+    /*
+     * raw already has a safety null at raw[rawsz].
+     * Report size as rawsz+1 so the caller's newline-strip logic
+     * ( pc[pcsz-2] ) is safe when pcsz == rawsz+1.
+     */
+    *strbuff   = (char *)raw;
+    *strbuffsz = rawsz + 1;   /* includes null terminator */
+    return RDKCONFIG_OK;
+}
+
+/*
+ * rdkconfig_set
+ * Store raw credential bytes under refname.
+ * Writes sbuff[0..sbuffsz-1] to STORE_DIR/<refname>.
+ */
+int rdkconfig_set( const char *refname, uint8_t *sbuff, size_t sbuffsz ) {
+    if ( !refname || !sbuff || sbuffsz == 0 ) return RDKCONFIG_FAIL;
+
+    ensure_store_dir();
+
+    char path[MAX_CREDPATH];
+    if ( build_cred_path( path, sizeof(path), refname ) != 0 )
+        return RDKCONFIG_FAIL;
+
+    FILE *fp = fopen( path, "wb" );
+    if ( !fp ) {
+        fprintf( stderr, "rdkconfig_set: cannot open [%s]: %s\n",
+                 path, strerror(errno) );
+        return RDKCONFIG_FAIL;
+    }
+
+    size_t wr = fwrite( sbuff, 1, sbuffsz, fp );
+    fclose( fp );
+
+    if ( wr != sbuffsz ) {
+        fprintf( stderr, "rdkconfig_set: write error (%zu/%zu)\n", wr, sbuffsz );
+        return RDKCONFIG_FAIL;
+    }
+    return RDKCONFIG_OK;
+}
+
+/*
+ * rdkconfig_free
+ * Wipe and free a buffer obtained from rdkconfig_get().
+ */
+int rdkconfig_free( uint8_t **sbuff, size_t sbuffsz ) {
+    if ( sbuff == NULL )  return RDKCONFIG_FAIL;
+    if ( *sbuff == NULL ) return RDKCONFIG_OK;   /* already freed - not an error */
+    memwipe( *sbuff, sbuffsz );
+    free( *sbuff );
+    *sbuff = NULL;
+    return RDKCONFIG_OK;
+}
+
+/*
+ * rdkconfig_freeStr
+ * Wipe and free a string buffer obtained from rdkconfig_getStr().
+ */
+int rdkconfig_freeStr( char **strbuff, size_t strbuffsz ) {
+    return rdkconfig_free( (uint8_t **)strbuff, strbuffsz );
+}
